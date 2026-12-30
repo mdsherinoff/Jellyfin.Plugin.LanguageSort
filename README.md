@@ -7,12 +7,18 @@ Automatically organizes your media files into **collections grouped by language*
 The plugin groups by each item's **original language** — not by whatever audio track a file happens to carry (which may be a dub). Detection order:
 
 1. **TMDb lookup** (recommended) — with a TMDb API key configured, the authoritative `original_language` is fetched using the item's TMDb id
-2. **Original-title script detection** — a title in Malayalam, Tamil, Korean, etc. script identifies the language
-3. **Audio stream tags** in the media files, as a last resort (for TV shows, the first few episodes are sampled)
+2. **Original-title script detection** — an original title in Malayalam, Tamil, Korean, etc. script identifies the language. Chinese characters, Cyrillic, Arabic and Devanagari are shared by several languages, so there an audio track in one of those languages decides (an unrelated one, such as an English dub, does not)
+3. **Audio stream tags** in the media files, as a last resort (for TV shows, the first few regular episodes are sampled)
+
+TMDb's answers are stored and checked again after 30 days. If TMDb can't be reached or rejects the API key, titles whose language isn't stored yet stay in the collection they are already in, new titles are placed by steps 2 and 3, and no collection is deleted until a run without failed lookups.
 
 A scheduled task, **Update Language Collections** (Dashboard → Scheduled Tasks → Library), then creates one Jellyfin collection per language ("Malayalam", "English", "French", …) and keeps them in sync as your library changes. It runs daily at 3:00 AM by default, and you can trigger it manually at any time.
 
-The collections appear in every Jellyfin client under **Collections**. Collections created by the plugin are tagged internally, so your own hand-made collections are never touched; if a language disappears from your library, its collection is removed automatically.
+The collections appear in every Jellyfin client under **Collections**. Collections created by the plugin are tagged internally, so your own hand-made collections are never touched, even if one has the same name as a language; if a language disappears from your library, its collection is removed automatically. (New collections are stored in folders like `French (LanguageSort fr) [boxset]` for this reason; only the plain name is shown.)
+
+Codes for the same language share one collection: Norwegian Bokmål (`nb`) is grouped as Norwegian (`no`), Filipino (`fil`) as Tagalog (`tl`), and Mandarin (`cmn`) as Chinese (`zh`). Norwegian Nynorsk and Cantonese stay separate. Separate collections made for such codes by older versions are merged.
+
+> **Important:** keep the server options **Group movies into collections** and **Group shows into collections** (Dashboard → Libraries → Display) turned off. They replace titles in library views with the collections they belong to, and language collections contain nearly every title. The plugin's settings page and the task log warn you when they are on.
 
 ## Configuration
 
@@ -23,18 +29,20 @@ Dashboard → Plugins → Language Sort:
 | Include Movies / TV Shows | Which item types to group |
 | Show "Unknown Language" group | Collect items whose language could not be determined by any method |
 | Language Display Format | English name ("French"), native name ("Français"), or ISO code ("FR") |
-| Pinned Languages | Comma-separated ISO codes (e.g. `en,hi,fr`) listed first in API results |
+| Pinned Languages | Comma-separated ISO codes (e.g. `en,hi,fr`) that come first, in this order, in API results and — when "Show language collections before other collections" is on — in the Collections view; the others follow alphabetically |
 | Guess language from original title script | Used when TMDb gives no answer, before audio track tags (on by default) |
-| Generate collection poster images | Auto-creates a poster with the language name for collections without an image; custom images are never overwritten (on by default) |
-| Show language collections before other collections | Pins them as one block at the top of the Collections view via a forced sort title (on by default) |
+| Generate collection poster images | Auto-creates a poster with the language name for collections without an image, and redraws it when the display format changes; custom images are never overwritten (on by default) |
+| Show language collections before other collections | Keeps them as one block at the top of the Collections view via a forced sort title (on by default). Native names in a non-Latin script are sorted by their English name |
 | Collection name prefix | Optional visible prefix, e.g. "Language:" gives "Language: Malayalam" |
 | TMDb API Key | Recommended; makes TMDb `original_language` the primary source for every matched item. Free key: themoviedb.org → Settings → API |
 
 After changing settings, re-run the **Update Language Collections** task to apply them.
 
+> **Note:** posters generated by version 1.0.8 or earlier can't be told apart from your own images, so they are never redrawn. To replace one, delete the collection's image and run the task again.
+
 ## REST API
 
-The plugin also exposes endpoints (require an authenticated Jellyfin session or API key):
+The plugin also exposes endpoints, which require an authenticated Jellyfin session or API key. A signed-in user only sees titles and counts allowed by their library access and parental controls; an API key sees everything. They use stored TMDb answers and local detection, and never contact TMDb themselves, so with a TMDb key, run the task before relying on their results:
 
 - `GET /LanguageSort/Groups` — all language groups with their code and item count
 - `GET /LanguageSort/Items?language=French` — items in one group (the code also works: `?language=fr`)
@@ -78,7 +86,7 @@ dotnet build --configuration Release
 
 Copy `bin/Release/net9.0/Jellyfin.Plugin.LanguageSort.dll` into a `LanguageSort` folder inside your Jellyfin `plugins` directory and restart Jellyfin.
 
-Releases are automated: pushing a tag like `v1.0.0` builds the plugin, publishes a GitHub release, and updates `manifest.json`.
+Releases are automated: pushing a tag of the form `v1.0.0` (no pre-release suffix, which Jellyfin can't parse) builds the plugin, publishes a GitHub release, and updates `manifest.json`.
 
 ## Compatibility
 

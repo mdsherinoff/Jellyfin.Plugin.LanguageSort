@@ -2,7 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using Microsoft.Extensions.Logging;
 using SkiaSharp;
+using SkiaSharp.HarfBuzz;
 
 namespace Jellyfin.Plugin.LanguageSort;
 
@@ -21,15 +23,44 @@ public static class CollectionImageGenerator
     /// Generates a PNG poster for the given collection title.
     /// </summary>
     /// <param name="title">The collection display name, e.g. "Malayalam".</param>
+    /// <param name="logger">Logger for text shaping problems.</param>
     /// <returns>A stream positioned at 0 containing PNG data.</returns>
-    public static MemoryStream GeneratePoster(string title)
+    public static MemoryStream GeneratePoster(string title, ILogger logger)
+    {
+        try
+        {
+            return GeneratePoster(title, shapeText: true);
+        }
+        catch (Exception ex)
+        {
+            // HarfBuzz or its native library may be missing from an unusual server build.
+            // Plain drawing is still right for scripts whose letters don't join or reorder.
+            logger.LogWarning(ex, "LanguageSort: text shaping is unavailable; drawing the poster for {Title} without it.", title);
+            return GeneratePoster(title, shapeText: false);
+        }
+    }
+
+    /// <summary>
+    /// Returns whether an image file has the format and size of a generated poster.
+    /// </summary>
+    /// <param name="path">Path of the image file.</param>
+    /// <returns><c>true</c> for a PNG with the poster dimensions.</returns>
+    public static bool HasPosterFormat(string path)
+    {
+        var info = SKBitmap.DecodeBounds(path);
+        return info.Width == Width
+               && info.Height == Height
+               && string.Equals(Path.GetExtension(path), ".png", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static MemoryStream GeneratePoster(string title, bool shapeText)
     {
         using var surface = SKSurface.Create(new SKImageInfo(Width, Height));
         var canvas = surface.Canvas;
 
         var hue = StableHue(title);
         DrawBackground(canvas, hue);
-        DrawTitle(canvas, title);
+        DrawTitle(canvas, title, shapeText);
 
         using var image = surface.Snapshot();
         using var data = image.Encode(SKEncodedImageFormat.Png, 100);
@@ -62,7 +93,7 @@ public static class CollectionImageGenerator
         canvas.DrawCircle(Width * 0.85f, Height * 0.15f, 260f, accent);
     }
 
-    private static void DrawTitle(SKCanvas canvas, string title)
+    private static void DrawTitle(SKCanvas canvas, string title, bool shapeText)
     {
         var typeface = ResolveTypeface(title);
 
@@ -70,7 +101,12 @@ public static class CollectionImageGenerator
         paint.Color = new SKColor(0xF5, 0xF5, 0xF5);
         paint.IsAntialias = true;
 
-        var (lines, fontSize) = Layout(title, typeface);
+        using var shaper = shapeText ? new TextShaper(typeface) : null;
+        Func<string, SKFont, float> measure = shaper is null
+            ? (text, f) => f.MeasureText(text)
+            : (text, f) => shaper.Measure(text, f);
+
+        var (lines, fontSize) = Layout(title, typeface, measure);
         using var font = new SKFont(typeface, fontSize);
 
         var lineHeight = fontSize * 1.2f;
@@ -79,7 +115,15 @@ public static class CollectionImageGenerator
 
         foreach (var line in lines)
         {
-            canvas.DrawText(line, Width / 2f, y, SKTextAlign.Center, font, paint);
+            if (shaper is null)
+            {
+                canvas.DrawText(line, Width / 2f, y, SKTextAlign.Center, font, paint);
+            }
+            else
+            {
+                shaper.DrawCentered(canvas, line, y, font, paint);
+            }
+
             y += lineHeight;
         }
     }
@@ -112,7 +156,7 @@ public static class CollectionImageGenerator
     /// Chooses the largest font size (120 down to 36) at which the title,
     /// wrapped at word boundaries, fits the poster width.
     /// </summary>
-    private static (List<string> Lines, float FontSize) Layout(string title, SKTypeface typeface)
+    private static (List<string> Lines, float FontSize) Layout(string title, SKTypeface typeface, Func<string, SKFont, float> measure)
     {
         var words = title.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (words.Length == 0)
@@ -123,12 +167,12 @@ public static class CollectionImageGenerator
         for (var size = 120f; size > 36f; size -= 4f)
         {
             using var font = new SKFont(typeface, size);
-            if (words.Max(w => font.MeasureText(w)) > MaxTextWidth)
+            if (words.Max(w => measure(w, font)) > MaxTextWidth)
             {
                 continue;
             }
 
-            var lines = Wrap(words, font);
+            var lines = Wrap(words, font, measure);
             if (lines.Count * size * 1.2f <= Height * 0.7f)
             {
                 return (lines, size);
@@ -136,10 +180,10 @@ public static class CollectionImageGenerator
         }
 
         using var minFont = new SKFont(typeface, 36f);
-        return (Wrap(words, minFont), 36f);
+        return (Wrap(words, minFont, measure), 36f);
     }
 
-    private static List<string> Wrap(string[] words, SKFont font)
+    private static List<string> Wrap(string[] words, SKFont font, Func<string, SKFont, float> measure)
     {
         var lines = new List<string>();
         var current = string.Empty;
@@ -147,7 +191,7 @@ public static class CollectionImageGenerator
         foreach (var word in words)
         {
             var candidate = current.Length == 0 ? word : current + " " + word;
-            if (font.MeasureText(candidate) <= MaxTextWidth)
+            if (measure(candidate, font) <= MaxTextWidth)
             {
                 current = candidate;
             }
@@ -182,5 +226,27 @@ public static class CollectionImageGenerator
         }
 
         return hash % 360u;
+    }
+
+    /// <summary>
+    /// Lays out text with HarfBuzz, which joins Arabic letters, places Indic vowel signs and
+    /// forms conjuncts. Skia on its own draws one glyph per character. All use of the HarfBuzz
+    /// assembly stays inside this class, so its absence only surfaces here.
+    /// </summary>
+    private sealed class TextShaper : IDisposable
+    {
+        private readonly SKShaper _shaper;
+
+        public TextShaper(SKTypeface typeface)
+        {
+            _shaper = new SKShaper(typeface);
+        }
+
+        public float Measure(string text, SKFont font) => _shaper.Shape(text, font).Width;
+
+        public void DrawCentered(SKCanvas canvas, string text, float y, SKFont font, SKPaint paint)
+            => canvas.DrawShapedText(_shaper, text, Width / 2f, y, SKTextAlign.Center, font, paint);
+
+        public void Dispose() => _shaper.Dispose();
     }
 }

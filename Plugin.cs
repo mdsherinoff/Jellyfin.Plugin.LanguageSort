@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using Jellyfin.Plugin.LanguageSort.Configuration;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Common.Plugins;
@@ -28,6 +29,13 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     /// Gets the current plugin instance.
     /// </summary>
     public static Plugin? Instance { get; private set; }
+
+    /// <summary>
+    /// Gets the folder for data the plugin keeps between runs. It sits beside the settings file
+    /// because <see cref="BasePlugin.DataFolderPath"/> includes the plugin version, so its
+    /// contents would be lost on every update.
+    /// </summary>
+    public string StateFolderPath => Path.Combine(ApplicationPaths.PluginConfigurationsPath, "Jellyfin.Plugin.LanguageSort");
 
     /// <inheritdoc />
     public override string Name => "Language Sort";

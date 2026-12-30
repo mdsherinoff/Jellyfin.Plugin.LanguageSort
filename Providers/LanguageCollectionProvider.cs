@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Data.Enums;
+using Jellyfin.Database.Implementations.Entities;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
@@ -53,12 +54,59 @@ public class LanguageCollectionProvider
     }
 
     /// <summary>
-    /// Groups the library by language, ordered with pinned languages first, then
-    /// alphabetically by display name.
+    /// Groups the library by language, looking up unknown original languages on TMDb.
     /// </summary>
     /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>The language groups.</returns>
-    public async Task<IReadOnlyList<LanguageGroup>> GetGroupsAsync(CancellationToken cancellationToken = default)
+    /// <returns>The language groups, and the items whose TMDb lookup failed.</returns>
+    public async Task<LanguageGrouping> GetGroupsAsync(CancellationToken cancellationToken = default)
+    {
+        var config = Plugin.Instance?.Configuration;
+        if (config is null)
+        {
+            return new LanguageGrouping(Array.Empty<LanguageGroup>(), Array.Empty<BaseItem>());
+        }
+
+        var items = GetItems(config, null);
+        _logger.LogInformation("LanguageSort: found {Count} items to group.", items.Count);
+
+        var apiKey = config.TmdbApiKey?.Trim();
+        var run = new TmdbLookupRun();
+        var languages = new List<(BaseItem Item, string? Language)>(items.Count);
+        var failedLookups = new List<BaseItem>();
+
+        try
+        {
+            foreach (var item in items)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var lookup = string.IsNullOrEmpty(apiKey)
+                    ? TmdbLookup.NoLanguage
+                    : await _tmdbClient.LookUpAsync(item, apiKey, run, cancellationToken).ConfigureAwait(false);
+                if (lookup.Failed)
+                {
+                    failedLookups.Add(item);
+                }
+
+                languages.Add((item, lookup.Language ?? DetectLocally(item, config)));
+            }
+        }
+        finally
+        {
+            // Also after a cancelled or failed run, so the next one doesn't start over.
+            _tmdbClient.SaveCache();
+        }
+
+        return new LanguageGrouping(BuildGroups(languages, config), failedLookups);
+    }
+
+    /// <summary>
+    /// Groups the items one user may see, using only what is already known:
+    /// TMDb is never called, so this is safe to run for any API request.
+    /// </summary>
+    /// <param name="user">The user whose library access and parental controls apply, or <c>null</c> for every item.</param>
+    /// <returns>The language groups that contain at least one visible item.</returns>
+    public IReadOnlyList<LanguageGroup> GetKnownGroups(User? user)
     {
         var config = Plugin.Instance?.Configuration;
         if (config is null)
@@ -66,33 +114,54 @@ public class LanguageCollectionProvider
             return Array.Empty<LanguageGroup>();
         }
 
+        var useTmdb = !string.IsNullOrWhiteSpace(config.TmdbApiKey);
+        var languages = GetItems(config, user)
+            .Select(item => (item, (useTmdb ? _tmdbClient.GetStoredLanguage(item) : null) ?? DetectLocally(item, config)));
+
+        return BuildGroups(languages, config);
+    }
+
+    /// <summary>
+    /// Returns the display name for a canonical language code in the given format.
+    /// </summary>
+    /// <param name="code">Canonical code from <see cref="LanguageHelper.Normalize"/>, or <see cref="UnknownLanguageCode"/>.</param>
+    /// <param name="format">"EnglishName", "NativeName", or "IsoCode".</param>
+    /// <returns>The display name.</returns>
+    public static string GetDisplayName(string code, string format)
+        => code == UnknownLanguageCode ? UnknownLanguageName : LanguageHelper.Resolve(code, format);
+
+    // ── helpers ──────────────────────────────────────────────────────────────
+
+    private IReadOnlyList<BaseItem> GetItems(Configuration.PluginConfiguration config, User? user)
+    {
         var includeItemTypes = BuildIncludeTypes(config);
         if (includeItemTypes.Length == 0)
         {
-            return Array.Empty<LanguageGroup>();
+            return Array.Empty<BaseItem>();
         }
 
-        var allItems = _libraryManager.GetItemList(new InternalItemsQuery
+        return _libraryManager.GetItemList(new InternalItemsQuery(user)
         {
             IncludeItemTypes = includeItemTypes,
             Recursive = true,
             IsVirtualItem = false
         });
+    }
 
-        _logger.LogInformation("LanguageSort: found {Count} items to group.", allItems.Count);
-
-        // Give TMDb a fresh chance each run, even if an earlier run hit failures.
-        _tmdbClient.ResetFailures();
-
+    /// <summary>
+    /// Builds the groups, ordered with pinned languages first (in the order the user
+    /// listed them), then alphabetically by display name.
+    /// </summary>
+    private static List<LanguageGroup> BuildGroups(
+        IEnumerable<(BaseItem Item, string? Language)> languages,
+        Configuration.PluginConfiguration config)
+    {
         // Keyed by canonical language code, so "ml" and "mal" land in one group.
         var grouped = new Dictionary<string, List<BaseItem>>(StringComparer.Ordinal);
 
-        foreach (var item in allItems)
+        foreach (var (item, language) in languages)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            var langCode = await ResolveLanguageAsync(item, config, cancellationToken).ConfigureAwait(false);
-            var key = LanguageHelper.Normalize(langCode);
+            var key = LanguageHelper.Normalize(language);
             if (key is null)
             {
                 if (!config.ShowUnknownLanguage)
@@ -112,28 +181,6 @@ public class LanguageCollectionProvider
             list.Add(item);
         }
 
-        var format = config.LanguageDisplayFormat;
-        var groups = grouped
-            .Select(kvp => new LanguageGroup(kvp.Key, GetDisplayName(kvp.Key, format), kvp.Value))
-            .ToList();
-
-        return SortGroups(groups, config);
-    }
-
-    /// <summary>
-    /// Returns the display name for a canonical language code in the given format.
-    /// </summary>
-    /// <param name="code">Canonical code from <see cref="LanguageHelper.Normalize"/>, or <see cref="UnknownLanguageCode"/>.</param>
-    /// <param name="format">"EnglishName", "NativeName", or "IsoCode".</param>
-    /// <returns>The display name.</returns>
-    public static string GetDisplayName(string code, string format)
-        => code == UnknownLanguageCode ? UnknownLanguageName : LanguageHelper.Resolve(code, format);
-
-    // ── helpers ──────────────────────────────────────────────────────────────
-
-    private static List<LanguageGroup> SortGroups(List<LanguageGroup> groups, Configuration.PluginConfiguration config)
-    {
-        // Pinned languages first (in the order the user listed them), then alphabetical.
         var pinnedCodes = (config.PinnedLanguages ?? string.Empty)
             .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Select(LanguageHelper.Normalize)
@@ -141,8 +188,13 @@ public class LanguageCollectionProvider
             .Distinct(StringComparer.Ordinal)
             .ToList();
 
-        return groups
-            .OrderBy(g => pinnedCodes.IndexOf(g.Code) is var i && i >= 0 ? i : int.MaxValue)
+        return grouped
+            .Select(kvp => new LanguageGroup(
+                kvp.Key,
+                GetDisplayName(kvp.Key, config.LanguageDisplayFormat),
+                kvp.Value,
+                pinnedCodes.IndexOf(kvp.Key) is var i && i >= 0 ? i + 1 : null))
+            .OrderBy(g => g.PinPosition ?? int.MaxValue)
             .ThenBy(g => g.DisplayName, StringComparer.OrdinalIgnoreCase)
             .ToList();
     }
@@ -164,64 +216,63 @@ public class LanguageCollectionProvider
     }
 
     /// <summary>
-    /// Resolves an item's language, preferring the film's original language over
-    /// whatever audio track the file happens to carry (which may be a dub):
-    /// 1. TMDb original_language (when an API key is configured),
-    /// 2. script detection on the original title,
-    /// 3. audio stream tags as a last resort.
+    /// Detects an item's language without TMDb. The script of the original title comes first,
+    /// because the audio track may be a dub. Where several languages share that script, an
+    /// audio track in one of them decides. Otherwise the first tagged audio track is used.
     /// </summary>
-    private async Task<string?> ResolveLanguageAsync(
-        BaseItem item,
-        Configuration.PluginConfiguration config,
-        CancellationToken cancellationToken)
+    private static string? DetectLocally(BaseItem item, Configuration.PluginConfiguration config)
     {
-        string? code = null;
-
-        if (!string.IsNullOrWhiteSpace(config.TmdbApiKey))
+        IReadOnlySet<string>? plausible = null;
+        var guess = config.UseOriginalTitleFallback ? ScriptLanguageDetector.Detect(item.OriginalTitle) : null;
+        if (guess is not null && !ScriptLanguageDetector.IsSharedScript(guess, out plausible))
         {
-            code = await _tmdbClient
-                .GetOriginalLanguageAsync(item, config.TmdbApiKey.Trim(), cancellationToken)
-                .ConfigureAwait(false);
+            return guess;
         }
 
-        if (code is null && config.UseOriginalTitleFallback)
+        var audioLanguages = item switch
         {
-            code = ScriptLanguageDetector.Detect(item.OriginalTitle)
-                   ?? ScriptLanguageDetector.Detect(item.Name);
-        }
-
-        return code ?? item switch
-        {
-            Video video => GetAudioLanguage(video),
-            Series series => GetSeriesAudioLanguage(series),
-            _ => null
+            Video video => GetAudioLanguages(video),
+            Series series => GetSeriesAudioLanguages(series),
+            _ => Enumerable.Empty<string>()
         };
+
+        return audioLanguages.FirstOrDefault(language => plausible?.Contains(language) ?? true) ?? guess;
     }
 
-    private static string? GetSeriesAudioLanguage(Series series)
-    {
-        foreach (var episode in series.GetRecursiveChildren(i => i is Episode).OfType<Video>().Take(EpisodeSampleSize))
-        {
-            var language = GetAudioLanguage(episode);
-            if (language is not null)
-            {
-                return language;
-            }
-        }
+    /// <summary>
+    /// Returns the audio languages of the first few episodes, regular seasons before specials.
+    /// Episodes are only inspected as far as the caller enumerates.
+    /// </summary>
+    private static IEnumerable<string> GetSeriesAudioLanguages(Series series)
+        => series.GetRecursiveChildren(i => i is Episode && !i.IsVirtualItem)
+            .OfType<Episode>()
+            .OrderBy(e => e.ParentIndexNumber is null or 0)
+            .ThenBy(e => e.ParentIndexNumber)
+            .ThenBy(e => e.IndexNumber ?? int.MaxValue)
+            .Take(EpisodeSampleSize)
+            .SelectMany(GetAudioLanguages);
 
-        return null;
-    }
-
-    private static string? GetAudioLanguage(Video video)
-    {
-        var language = video.GetMediaStreams()
-            .FirstOrDefault(s => s.Type == MediaStreamType.Audio && !string.IsNullOrWhiteSpace(s.Language))
-            ?.Language?.Trim().ToLowerInvariant();
-
-        // und = undetermined, zxx = no linguistic content, mul/mis = multiple/uncoded
-        return language is null or "und" or "zxx" or "mul" or "mis" ? null : language;
-    }
+    /// <summary>
+    /// Returns the canonical language of each audio track that is tagged with a real language.
+    /// </summary>
+    private static IEnumerable<string> GetAudioLanguages(Video video)
+        => video.GetMediaStreams()
+            .Where(s => s.Type == MediaStreamType.Audio)
+            .Select(s => LanguageHelper.Normalize(s.Language))
+            .OfType<string>()
+            // und = undetermined, zxx = no linguistic content, mul/mis = multiple/uncoded
+            .Where(language => language is not ("und" or "zxx" or "mul" or "mis"));
 }
+
+/// <summary>
+/// The result of grouping the library.
+/// </summary>
+/// <param name="Groups">The language groups.</param>
+/// <param name="FailedLookups">
+/// Items whose TMDb lookup failed. They are grouped by local detection, or missing from
+/// <paramref name="Groups"/> when that finds nothing and the unknown group is turned off.
+/// </param>
+public sealed record LanguageGrouping(IReadOnlyList<LanguageGroup> Groups, IReadOnlyList<BaseItem> FailedLookups);
 
 /// <summary>
 /// One language group: its canonical code, display name and items.
@@ -229,4 +280,5 @@ public class LanguageCollectionProvider
 /// <param name="Code">Canonical language code (stable across display formats), or "unknown".</param>
 /// <param name="DisplayName">Display name in the configured format.</param>
 /// <param name="Items">The items in this group.</param>
-public sealed record LanguageGroup(string Code, string DisplayName, IReadOnlyList<BaseItem> Items);
+/// <param name="PinPosition">1-based position in the pinned languages setting, or <c>null</c> when not pinned.</param>
+public sealed record LanguageGroup(string Code, string DisplayName, IReadOnlyList<BaseItem> Items, int? PinPosition);

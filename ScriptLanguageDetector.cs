@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 
 namespace Jellyfin.Plugin.LanguageSort;
@@ -53,6 +54,34 @@ public static class ScriptLanguageDetector
     };
 
     /// <summary>
+    /// Languages commonly written in a script that several languages share, keyed by the
+    /// language guessed for that script. Scripts missing here identify their language on their own.
+    /// </summary>
+    private static readonly Dictionary<string, HashSet<string>> LanguagesBySharedScript = new(StringComparer.Ordinal)
+    {
+        // Han (without kana)
+        ["zh"] = new(StringComparer.Ordinal) { "zh", "yue", "ja", "wuu", "nan", "hak", "gan", "hsn", "lzh" },
+
+        // Cyrillic
+        ["ru"] = new(StringComparer.Ordinal)
+        {
+            "ru", "uk", "be", "bg", "sr", "sh", "bs", "mk", "kk", "ky", "mn", "tg", "tt", "ba", "cv", "ce", "os", "ab", "av", "sah", "uz", "az"
+        },
+
+        // Arabic
+        ["ar"] = new(StringComparer.Ordinal)
+        {
+            "ar", "arz", "ary", "arq", "aeb", "apc", "ajp", "acm", "afb", "fa", "prs", "ur", "ps", "ku", "ckb", "sd", "ug", "pa", "pnb", "ks", "bal", "az", "azb"
+        },
+
+        // Devanagari
+        ["hi"] = new(StringComparer.Ordinal)
+        {
+            "hi", "mr", "ne", "new", "sa", "bho", "mai", "mag", "awa", "hne", "bgc", "raj", "kok", "gom", "doi", "brx"
+        },
+    };
+
+    /// <summary>
     /// Attempts to determine the language of <paramref name="text"/> from its script.
     /// </summary>
     /// <param name="text">Text to analyse, typically a title.</param>
@@ -69,12 +98,20 @@ public static class ScriptLanguageDetector
 
         foreach (var ch in text)
         {
+            // The middle dot also separates words in Chinese titles.
+            if (ch == '\u30FB')
+            {
+                continue;
+            }
+
             foreach (var (start, end, language) in ScriptRanges)
             {
                 if (ch >= start && ch <= end)
                 {
                     counts[language] = counts.GetValueOrDefault(language) + 1;
-                    if (language == "ja")
+
+                    // The long-vowel mark (U+30FC) looks like a dash, so it needs other kana beside it.
+                    if (language == "ja" && ch != '\u30FC')
                     {
                         hasKana = true;
                     }
@@ -82,6 +119,11 @@ public static class ScriptLanguageDetector
                     break;
                 }
             }
+        }
+
+        if (!hasKana)
+        {
+            counts.Remove("ja");
         }
 
         if (counts.Count == 0)
@@ -97,5 +139,19 @@ public static class ScriptLanguageDetector
 
         var best = counts.OrderByDescending(kvp => kvp.Value).First();
         return best.Value >= MinimumMatches ? best.Key : null;
+    }
+
+    /// <summary>
+    /// Returns whether the script behind a guess is shared by several languages, so that
+    /// an audio track in one of them is better evidence than the guess itself.
+    /// </summary>
+    /// <param name="guess">A result of <see cref="Detect"/>.</param>
+    /// <param name="languages">Canonical codes of the languages plausibly written in that script.</param>
+    /// <returns><c>true</c> when the script is shared.</returns>
+    public static bool IsSharedScript(string guess, [NotNullWhen(true)] out IReadOnlySet<string>? languages)
+    {
+        var isShared = LanguagesBySharedScript.TryGetValue(guess, out var set);
+        languages = set;
+        return isShared;
     }
 }

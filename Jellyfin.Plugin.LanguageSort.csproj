@@ -12,10 +12,13 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Jellyfin.Model" Version="10.11.5" />
-    <PackageReference Include="Jellyfin.Controller" Version="10.11.5" />
-    <!-- Compile-time only: the server already loads this exact version; the plugin binds to it at runtime. -->
+    <!-- Build against the oldest supported server (targetAbi): an assembly reference is satisfied by the
+         same or a newer version, so referencing a later 10.11.x would stop older 10.11 servers loading the plugin. -->
+    <PackageReference Include="Jellyfin.Model" Version="10.11.0" />
+    <PackageReference Include="Jellyfin.Controller" Version="10.11.0" />
+    <!-- Compile-time only: every 10.11.x server ships these exact versions; the plugin binds to them at runtime. -->
     <PackageReference Include="SkiaSharp" Version="3.116.1" ExcludeAssets="runtime" />
+    <PackageReference Include="SkiaSharp.HarfBuzz" Version="3.116.1" ExcludeAssets="runtime" />
   </ItemGroup>
 
   <ItemGroup>

@@ -1,7 +1,7 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 
 namespace Jellyfin.Plugin.LanguageSort;
 
@@ -10,7 +10,28 @@ namespace Jellyfin.Plugin.LanguageSort;
 /// </summary>
 public static class LanguageHelper
 {
-    private static readonly ConcurrentDictionary<string, CultureInfo?> CultureCache = new(StringComparer.Ordinal);
+    /// <summary>
+    /// Codes that are deprecated, or that name a variety most tags and TMDb file under a
+    /// broader code, mapped to the code this plugin groups by. Nynorsk ("nn") and
+    /// Cantonese ("yue") are deliberately separate.
+    /// </summary>
+    private static readonly Dictionary<string, string> CanonicalByAlias = new(StringComparer.Ordinal)
+    {
+        ["nb"] = "no",
+        ["fil"] = "tl",
+        ["cmn"] = "zh",
+        ["iw"] = "he",
+        ["in"] = "id",
+        ["mo"] = "ro",
+        ["ji"] = "yi",
+    };
+
+    private static readonly string[] DisplayFormats = { "EnglishName", "NativeName", "IsoCode" };
+
+    /// <summary>
+    /// Neutral cultures by 3-letter code, built once because the lookup needs a scan of every culture.
+    /// </summary>
+    private static readonly Lazy<Dictionary<string, CultureInfo>> CulturesByThreeLetterCode = new(BuildThreeLetterIndex);
 
     /// <summary>
     /// Maps ISO 639-2/B (bibliographic) codes to their 639-2/T (terminology) equivalent,
@@ -42,8 +63,8 @@ public static class LanguageHelper
     /// <summary>
     /// Returns a canonical, display-format-independent key for a language code, so
     /// that e.g. "ml", "mal" and "ml-IN" all map to the same group: the 2-letter code
-    /// when one exists, otherwise the 3-letter code. Unrecognised codes are returned
-    /// lower-cased. Returns <c>null</c> for an empty code.
+    /// when one exists, otherwise the 3-letter code. Aliases such as "nb" and "no" share
+    /// one key. Unrecognised codes are returned lower-cased. Returns <c>null</c> for an empty code.
     /// </summary>
     /// <param name="isoCode">ISO 639 language code (2 or 3 letters), optionally with a region subtag.</param>
     /// <returns>The canonical key, or <c>null</c>.</returns>
@@ -55,8 +76,22 @@ public static class LanguageHelper
         }
 
         var code = isoCode.Trim().ToLowerInvariant();
-        var culture = CultureCache.GetOrAdd(code, FindCulture);
-        return culture is null ? code : culture.TwoLetterISOLanguageName.ToLowerInvariant();
+        var key = FindCulture(code)?.TwoLetterISOLanguageName.ToLowerInvariant() ?? code;
+        return CanonicalByAlias.GetValueOrDefault(key, key);
+    }
+
+    /// <summary>
+    /// Returns every value a collection for this language may have been tagged with by any
+    /// version of the plugin, canonical code first: the code, its aliases, and (before
+    /// v1.0.7) the lower-cased display name of any of those in any display format.
+    /// </summary>
+    /// <param name="code">Canonical code from <see cref="Normalize"/>.</param>
+    /// <returns>The possible tag values, in order of preference.</returns>
+    public static IReadOnlyList<string> GetKnownTags(string code)
+    {
+        var codes = CanonicalByAlias.Where(a => a.Value == code).Select(a => a.Key).Prepend(code).ToList();
+        var displayNames = codes.SelectMany(c => DisplayFormats.Select(f => Resolve(c, f).ToLowerInvariant()));
+        return codes.Concat(displayNames).Distinct(StringComparer.Ordinal).ToList();
     }
 
     /// <summary>
@@ -74,7 +109,7 @@ public static class LanguageHelper
         }
 
         var code = isoCode.Trim().ToLowerInvariant();
-        var culture = CultureCache.GetOrAdd(code, FindCulture);
+        var culture = FindCulture(code);
         if (culture is null)
         {
             return code.ToUpperInvariant();
@@ -121,13 +156,9 @@ public static class LanguageHelper
             threeLetterCode = terminology;
         }
 
-        foreach (var culture in CultureInfo.GetCultures(CultureTypes.NeutralCultures))
+        if (CulturesByThreeLetterCode.Value.TryGetValue(threeLetterCode, out var neutralCulture))
         {
-            if (string.Equals(culture.ThreeLetterISOLanguageName, threeLetterCode, StringComparison.OrdinalIgnoreCase)
-                && !string.IsNullOrEmpty(culture.Name))
-            {
-                return culture;
-            }
+            return neutralCulture;
         }
 
         // Some languages (e.g. "yue", Cantonese) have no neutral culture whose
@@ -141,6 +172,20 @@ public static class LanguageHelper
         {
             return null;
         }
+    }
+
+    private static Dictionary<string, CultureInfo> BuildThreeLetterIndex()
+    {
+        var index = new Dictionary<string, CultureInfo>(StringComparer.OrdinalIgnoreCase);
+        foreach (var culture in CultureInfo.GetCultures(CultureTypes.NeutralCultures))
+        {
+            if (!string.IsNullOrEmpty(culture.Name))
+            {
+                index.TryAdd(culture.ThreeLetterISOLanguageName, culture);
+            }
+        }
+
+        return index;
     }
 
     private static string StripRegion(string name)

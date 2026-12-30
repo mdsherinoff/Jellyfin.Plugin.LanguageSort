@@ -20,6 +20,15 @@
                         scheduled task (Dashboard &rarr; Scheduled Tasks) to apply changes.
                     </p>
 
+                    <div id="groupingWarning" class="fieldDescription" role="alert"
+                         style="display: none; border-left: 0.3em solid #e5a00d; padding: 0.5em 1em; margin-bottom: 1.5em;">
+                        <strong>Library views are being replaced by collections.</strong>
+                        This server has <strong><span id="groupingWarningOptions"></span></strong> turned on.
+                        Because language collections contain nearly every title, your libraries will show
+                        those collections instead of the titles themselves. Turn the option off under
+                        Dashboard &rarr; Libraries &rarr; Display.
+                    </div>
+
                     <div class="checkboxContainer checkboxContainer-withDescription">
                         <label class="emby-checkbox-label">
                             <input id="chkIncludeMovies" name="IncludeMovies" type="checkbox" is="emby-checkbox" />
@@ -50,8 +59,9 @@
                             <span>Show language collections before other collections</span>
                         </label>
                         <div class="fieldDescription">
-                            Pins language collections as one block at the top of the Collections view
-                            (when sorted by name), before franchise and other collections.
+                            Keeps language collections as one block at the top of the Collections view
+                            (when sorted by name), before franchise and other collections, with the
+                            pinned languages below first.
                         </div>
                     </div>
 
@@ -71,8 +81,10 @@
                             <span>Generate collection poster images</span>
                         </label>
                         <div class="fieldDescription">
-                            Creates a poster with the language name for collections that have no image.
-                            Your own custom images are never overwritten.
+                            Creates a poster with the language name for collections that have no image, and
+                            redraws it when the display format changes. Your own custom images are never
+                            overwritten. Posters made by version 1.0.8 or earlier are not redrawn; delete
+                            the image to get a new one.
                         </div>
                     </div>
 
@@ -84,7 +96,9 @@
                         <div class="fieldDescription">
                             When TMDb gives no answer, detect the language from the writing system of
                             the original title (e.g. Malayalam, Tamil, Korean scripts) before falling
-                            back to audio track tags.
+                            back to audio track tags. For scripts shared by several languages (Chinese
+                            characters, Cyrillic, Arabic, Devanagari), an audio track in one of those
+                            languages decides.
                         </div>
                     </div>
 
@@ -103,7 +117,9 @@
                         <input id="txtPinnedLanguages" name="PinnedLanguages" type="text" is="emby-input"
                                placeholder="en,fr,de" />
                         <div class="fieldDescription">
-                            These languages will appear at the top of the list. Example: <code>en,hi,fr</code>
+                            These languages come first, in this order, followed by the others alphabetically.
+                            Example: <code>en,hi,fr</code>. In the Collections view this needs
+                            "Show language collections before other collections".
                         </div>
                     </div>
 
@@ -113,7 +129,8 @@
                         <div class="fieldDescription">
                             When set, each item's authoritative "original language" is fetched from TMDb
                             and preferred over audio track tags (which may belong to a dub). Get a free
-                            v3 key at themoviedb.org &rarr; Settings &rarr; API.
+                            v3 key at themoviedb.org &rarr; Settings &rarr; API. Answers are stored and
+                            checked again after 30 days.
                         </div>
                     </div>
 
@@ -132,6 +149,23 @@
                 pluginUniqueId: 'a1b2c3d4-e5f6-7890-abcd-ef1234567890'
             };
 
+            var serverConfiguration = {};
+
+            function updateGroupingWarning() {
+                var options = [];
+                if (serverConfiguration.EnableGroupingMoviesIntoCollections && document.querySelector('#chkIncludeMovies').checked) {
+                    options.push('"Group movies into collections"');
+                }
+                if (serverConfiguration.EnableGroupingShowsIntoCollections && document.querySelector('#chkIncludeTvShows').checked) {
+                    options.push('"Group shows into collections"');
+                }
+                document.querySelector('#groupingWarningOptions').textContent = options.join(' and ');
+                document.querySelector('#groupingWarning').style.display = options.length ? 'block' : 'none';
+            }
+
+            document.querySelector('#chkIncludeMovies').addEventListener('change', updateGroupingWarning);
+            document.querySelector('#chkIncludeTvShows').addEventListener('change', updateGroupingWarning);
+
             document.querySelector('#LanguageSortConfigPage').addEventListener('pageshow', function () {
                 Dashboard.showLoadingMsg();
                 ApiClient.getPluginConfiguration(LanguageSortConfig.pluginUniqueId).then(function (config) {
@@ -145,7 +179,12 @@
                     document.querySelector('#selLanguageFormat').value = config.LanguageDisplayFormat;
                     document.querySelector('#txtPinnedLanguages').value = config.PinnedLanguages;
                     document.querySelector('#txtTmdbApiKey').value = config.TmdbApiKey || '';
+                    updateGroupingWarning();
                     Dashboard.hideLoadingMsg();
+                });
+                ApiClient.getServerConfiguration().then(function (configuration) {
+                    serverConfiguration = configuration;
+                    updateGroupingWarning();
                 });
             });
 

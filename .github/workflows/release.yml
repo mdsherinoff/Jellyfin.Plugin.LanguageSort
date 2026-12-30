@@ -13,6 +13,15 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      # The tag filter above also matches tags like v1.1.0-beta.1, but Jellyfin
+      # can't parse such a version in the manifest.
+      - name: Check tag format
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag '$GITHUB_REF_NAME' is not of the form v1.2.3; nothing was built or published."
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@v7
 
